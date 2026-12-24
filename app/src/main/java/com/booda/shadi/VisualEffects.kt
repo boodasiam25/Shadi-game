@@ -20,7 +20,18 @@ data class Particle(
 class VisualEffects {
     private val particles = mutableListOf<Particle>()
 
-    fun spawnBurst(x: Float, y: Float, color: Int, count: Int = 10, radius: Float = 7f, life: Int = 20) {
+    fun clear() {
+        particles.clear()
+    }
+
+    fun spawnBurst(
+        x: Float,
+        y: Float,
+        color: Int,
+        count: Int = 10,
+        radius: Float = 7f,
+        life: Int = 20
+    ) {
         val safeCount = max(1, count)
         for (i in 0 until safeCount) {
             val angle = (i.toFloat() / safeCount) * 6.2831853f

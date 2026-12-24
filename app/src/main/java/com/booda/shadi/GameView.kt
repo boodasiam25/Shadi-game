@@ -17,7 +17,6 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
 
-
 private data class Platform(val rect: RectF)
 private data class Spike(val rect: RectF)
 private data class Coin(val x: Float, val y: Float, var collected: Boolean = false)
@@ -31,7 +30,7 @@ private data class Enemy(
     val patrolMaxX: Float,
     var vx: Float,
     var hp: Int,
-    var maxHp: Int,
+    val maxHp: Int,
     val aggroRange: Float,
     val isRanged: Boolean,
     val isBoss: Boolean = false,
@@ -50,15 +49,6 @@ private data class Projectile(
     var life: Int = 110
 )
 
-private data class Particle(
-    var x: Float,
-    var y: Float,
-    var vx: Float,
-    var vy: Float,
-    val color: Int,
-    var life: Int
-)
-
 private data class SlashEffect(
     var x: Float,
     var y: Float,
@@ -68,7 +58,7 @@ private data class SlashEffect(
 
 class GameView(
     context: Context,
-    initialState: GameState,
+    initialState: GameState = GameState.PLAYING,
     private val level: Int = 1,
     private val onScoreChanged: (Int) -> Unit = {},
     private val onLevelComplete: (Int, Int) -> Unit = { _, _ -> },
@@ -82,13 +72,14 @@ class GameView(
 
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val effects = VisualEffects()
 
     private val worldWidth = 4200f
     private val groundY = 760f
     private var cameraX = 0f
     private var shakeFrames = 0
 
-    // Shadi stats
+    // Shadi
     private var px = 140f
     private var py = groundY - 96f
     private val pw = 64f
@@ -116,13 +107,12 @@ class GameView(
     private val enemyBmp: Bitmap? = loadDrawableBitmap("enemy_sprite")
     private val bossBmp: Bitmap? = loadDrawableBitmap("boss_sprite")
 
-    // Entities
+    // World entities
     private val platforms = mutableListOf<Platform>()
     private val spikes = mutableListOf<Spike>()
     private val coins = mutableListOf<Coin>()
     private val enemies = mutableListOf<Enemy>()
     private val projectiles = mutableListOf<Projectile>()
-    private val particles = mutableListOf<Particle>()
     private val slashes = mutableListOf<SlashEffect>()
     private val goalRect = RectF(worldWidth - 210f, groundY - 210f, worldWidth - 75f, groundY)
 
@@ -154,8 +144,8 @@ class GameView(
         coins.clear()
         enemies.clear()
         projectiles.clear()
-        particles.clear()
         slashes.clear()
+        effects.clear()
 
         px = 140f
         py = groundY - ph
@@ -199,24 +189,26 @@ class GameView(
 
         val scaleHp = 45 + (lvl - 1) * 18
         val spans = listOf(
-            520f..840f,
-            1050f..1490f,
-            1620f..2010f,
-            2200f..2650f,
-            2740f..3220f,
-            3420f..3760f
+            Pair(520f, 840f),
+            Pair(1050f, 1490f),
+            Pair(1620f, 2010f),
+            Pair(2200f, 2650f),
+            Pair(2740f, 3220f),
+            Pair(3420f, 3760f)
         )
 
         spans.forEachIndexed { idx, span ->
+            val minX = span.first
+            val maxX = span.second
             val ranged = idx % 2 == 1
             enemies.add(
                 Enemy(
-                    x = (span.first + span.last) * 0.5f,
+                    x = (minX + maxX) * 0.5f,
                     y = groundY - 90f,
                     w = 64f,
                     h = 90f,
-                    patrolMinX = span.first,
-                    patrolMaxX = span.last,
+                    patrolMinX = minX,
+                    patrolMaxX = maxX,
                     vx = if (idx % 2 == 0) 2.5f else -2.5f,
                     hp = scaleHp,
                     maxHp = scaleHp,
@@ -226,7 +218,6 @@ class GameView(
             )
         }
 
-        // Boss at the end of every level
         val bossHp = 200 + lvl * 75
         enemies.add(
             Enemy(
@@ -261,7 +252,11 @@ class GameView(
     }
 
     fun togglePause() {
-        state = if (state == GameState.PLAYING) GameState.PAUSED else GameState.PLAYING
+        state = when (state) {
+            GameState.PLAYING -> GameState.PAUSED
+            GameState.PAUSED -> GameState.PLAYING
+            else -> state
+        }
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
@@ -303,23 +298,6 @@ class GameView(
             renderFrame()
             val dt = System.currentTimeMillis() - t0
             runCatching { Thread.sleep(max(1L, frameMs - dt)) }
-        }
-    }
-
-    private fun spawnBurst(x: Float, y: Float, color: Int, count: Int) {
-        for (i in 0 until count) {
-            val angle = (i.toFloat() / max(1, count)) * 6.28f
-            val speed = 3f + (i % 5) * 1.4f
-            particles.add(
-                Particle(
-                    x = x,
-                    y = y,
-                    vx = kotlin.math.cos(angle) * speed,
-                    vy = sin(angle) * speed - 2f,
-                    color = color,
-                    life = 18
-                )
-            )
         }
     }
 
@@ -380,28 +358,24 @@ class GameView(
 
         val playerRect = RectF(px, py, px + pw, py + ph)
 
-        // Spikes
         for (spike in spikes) {
             if (RectF.intersects(playerRect, spike.rect)) {
                 damagePlayer(18, if (facing > 0f) -10f else 10f)
             }
         }
 
-        // Coins
         for (c in coins) {
             if (!c.collected) {
                 val cRect = RectF(c.x - 24f, c.y - 24f, c.x + 24f, c.y + 24f)
                 if (RectF.intersects(playerRect, cRect)) {
                     c.collected = true
                     addScore(50)
-                    spawnBurst(c.x, c.y, Color.parseColor("#FACC15"), 6)
+                    effects.spawnBurst(c.x, c.y, Color.parseColor("#FACC15"), count = 6, radius = 6f, life = 16)
                 }
             }
         }
 
-        // Enemies AI
         val pCenterX = px + pw * 0.5f
-        val pCenterY = py + ph * 0.5f
         val eIter = enemies.iterator()
         while (eIter.hasNext()) {
             val e = eIter.next()
@@ -449,7 +423,6 @@ class GameView(
             }
         }
 
-        // Projectiles
         val projIter = projectiles.iterator()
         while (projIter.hasNext()) {
             val pr = projIter.next()
@@ -479,7 +452,6 @@ class GameView(
             }
         }
 
-        // Slashes
         val slashIter = slashes.iterator()
         while (slashIter.hasNext()) {
             val s = slashIter.next()
@@ -488,18 +460,8 @@ class GameView(
             if (s.life <= 0) slashIter.remove()
         }
 
-        // Particles
-        val partIter = particles.iterator()
-        while (partIter.hasNext()) {
-            val pt = partIter.next()
-            pt.x += pt.vx
-            pt.y += pt.vy
-            pt.vy += 0.35f
-            pt.life--
-            if (pt.life <= 0) partIter.remove()
-        }
+        effects.update()
 
-        // Goal portal (unlocked once boss is defeated)
         val bossAlive = enemies.any { it.isBoss }
         if (!bossAlive && RectF.intersects(playerRect, goalRect) && !finishedNotified) {
             finishedNotified = true
@@ -519,10 +481,10 @@ class GameView(
         comboCount++
         comboTimer = 110
         shakeFrames = max(shakeFrames, 5)
-        spawnBurst(e.x + e.w * 0.5f, e.y + e.h * 0.5f, Color.parseColor("#F97316"), 8)
+        effects.spawnBurst(e.x + e.w * 0.5f, e.y + e.h * 0.5f, Color.parseColor("#F97316"), count = 8, radius = 7f, life = 18)
         if (e.hp <= 0) {
             addScore((if (e.isBoss) 500 else 120) + comboCount * 15)
-            spawnBurst(e.x + e.w * 0.5f, e.y + e.h * 0.5f, Color.parseColor("#EF4444"), 18)
+            effects.spawnBurst(e.x + e.w * 0.5f, e.y + e.h * 0.5f, Color.parseColor("#EF4444"), count = 18, radius = 9f, life = 24)
             iter.remove()
         }
     }
@@ -534,7 +496,7 @@ class GameView(
         shakeFrames = 10
         vx = knockVx
         vy = -8f
-        spawnBurst(px + pw * 0.5f, py + ph * 0.5f, Color.parseColor("#FF8A80"), 12)
+        effects.spawnBurst(px + pw * 0.5f, py + ph * 0.5f, Color.parseColor("#FF8A80"), count = 12, radius = 7f, life = 20)
         if (hp <= 0 && !finishedNotified) {
             finishedNotified = true
             state = GameState.GAME_OVER
@@ -560,7 +522,7 @@ class GameView(
         energy -= 25
         dashFrames = 10
         dashCooldown = 34
-        spawnBurst(px + pw * 0.5f, py + ph * 0.5f, Color.parseColor("#38BDF8"), 10)
+        effects.spawnBurst(px + pw * 0.5f, py + ph * 0.5f, Color.parseColor("#38BDF8"), count = 10, radius = 7f, life = 18)
     }
 
     private fun triggerMelee() {
@@ -602,7 +564,6 @@ class GameView(
             val h = canvas.height.toFloat()
             val scaleY = h / 960f
 
-            // Parallax sky
             val sky = LinearGradient(
                 0f, 0f, 0f, h,
                 Color.parseColor("#090E1A"),
@@ -613,7 +574,6 @@ class GameView(
             canvas.drawRect(0f, 0f, w, h, paint)
             paint.shader = null
 
-            // Distant mountains (parallax 0.25)
             paint.color = Color.parseColor("#132238")
             val mOffset = -(cameraX * 0.25f) % 600f
             var mx = mOffset - 600f
@@ -628,13 +588,11 @@ class GameView(
             canvas.scale(1f, scaleY)
             canvas.translate(-cameraX + shakeX, shakeY)
 
-            // Ground
             paint.color = Color.parseColor("#0F172A")
             canvas.drawRect(0f, groundY, worldWidth, 960f, paint)
             paint.color = Color.parseColor("#38BDF8")
             canvas.drawRect(0f, groundY, worldWidth, groundY + 10f, paint)
 
-            // Platforms
             for (plat in platforms) {
                 paint.color = Color.parseColor("#334155")
                 canvas.drawRoundRect(plat.rect, 12f, 12f, paint)
@@ -642,24 +600,20 @@ class GameView(
                 canvas.drawRect(plat.rect.left, plat.rect.top, plat.rect.right, plat.rect.top + 6f, paint)
             }
 
-            // Spikes
             paint.color = Color.parseColor("#F43F5E")
             for (sp in spikes) {
                 canvas.drawRect(sp.rect, paint)
             }
 
-            // Goal portal
             val bossAlive = enemies.any { it.isBoss }
             paint.color = if (bossAlive) Color.parseColor("#475569") else Color.parseColor("#22C55E")
             canvas.drawRoundRect(goalRect, 24f, 24f, paint)
 
-            // Coins
             paint.color = Color.parseColor("#FACC15")
             for (c in coins) {
                 if (!c.collected) canvas.drawCircle(c.x, c.y, 18f, paint)
             }
 
-            // Enemies + Boss
             for (e in enemies) {
                 paint.color = Color.parseColor("#334155")
                 canvas.drawRect(e.patrolMinX, groundY + 15f, e.patrolMaxX, groundY + 21f, paint)
@@ -678,7 +632,6 @@ class GameView(
                     canvas.drawRoundRect(rect, 16f, 16f, paint)
                 }
 
-                // HP bar
                 val ratio = e.hp.toFloat() / max(1, e.maxHp)
                 paint.color = Color.parseColor("#1E293B")
                 canvas.drawRect(e.x, e.y - 18f, e.x + e.w, e.y - 8f, paint)
@@ -686,7 +639,6 @@ class GameView(
                 canvas.drawRect(e.x, e.y - 18f, e.x + e.w * ratio, e.y - 8f, paint)
             }
 
-            // Shadi
             val blink = invulnFrames > 0 && (invulnFrames / 3) % 2 == 0
             if (!blink) {
                 val bob = if (abs(vx) > 0.6f) sin(animTick).toFloat() * 4f else 0f
@@ -702,24 +654,17 @@ class GameView(
                 }
             }
 
-            // Projectiles
             for (pr in projectiles) {
                 paint.color = if (pr.fromPlayer) Color.parseColor("#38BDF8") else Color.parseColor("#FB7185")
                 canvas.drawOval(RectF(pr.x - 18f, pr.y - 10f, pr.x + 18f, pr.y + 10f), paint)
             }
 
-            // Slashes
             paint.color = Color.parseColor("#BAE6FD")
             for (s in slashes) {
                 canvas.drawOval(RectF(s.x - 52f, s.y - 30f, s.x + 52f, s.y + 30f), paint)
             }
 
-            // Particles
-            for (pt in particles) {
-                paint.color = pt.color
-                canvas.drawCircle(pt.x, pt.y, 7f, paint)
-            }
-
+            effects.draw(canvas, paint)
             canvas.restore()
 
             // HUD
@@ -733,7 +678,6 @@ class GameView(
                 canvas.drawText("COMBO x$comboCount", 28f, 152f, textPaint)
             }
 
-            // HP & Energy bars
             paint.color = Color.parseColor("#334155")
             canvas.drawRect(28f, 80f, 348f, 108f, paint)
             paint.color = Color.parseColor("#22C55E")
@@ -744,7 +688,6 @@ class GameView(
             paint.color = Color.parseColor("#0EA5E9")
             canvas.drawRect(28f, 114f, 28f + 240f * (energy.toFloat() / maxEnergy), 132f, paint)
 
-            // Touch buttons
             drawPad(canvas, leftBtn, "◀", if (moveLeftHeld) "#475569" else "#1E293B")
             drawPad(canvas, rightBtn, "▶", if (moveRightHeld) "#475569" else "#1E293B")
             drawPad(canvas, jumpBtn, "نط", "#0284C7")
