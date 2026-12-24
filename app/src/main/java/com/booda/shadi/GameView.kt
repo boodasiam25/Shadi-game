@@ -5,432 +5,821 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.RectF
+import android.graphics.Shader
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import kotlin.math.abs
-import kotlin.math.hypot
-import kotlin.random.Random
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sin
 
-data class Bullet(var x: Float, var y: Float, val vx: Float, val vy: Float, val damage: Int, val fromPlayer: Boolean, val isRocket: Boolean = false)
-data class EnemyEntity(val kind: EnemyKind, var x: Float, var y: Float, var hp: Int, val maxHp: Int, var cooldown: Float = 1.2f)
-data class Pickup(val isHeart: Boolean, var x: Float, var y: Float, var collected: Boolean = false)
-data class Explosion(var x: Float, var y: Float, var radius: Float, var life: Float = 0.35f)
+enum class GameState {
+    PLAYING,
+    PAUSED,
+    VICTORY,
+    GAME_OVER
+}
+
+private data class Platform(val rect: RectF)
+private data class Spike(val rect: RectF)
+private data class Coin(val x: Float, val y: Float, var collected: Boolean = false)
+
+private data class Enemy(
+    var x: Float,
+    var y: Float,
+    val w: Float,
+    val h: Float,
+    val patrolMinX: Float,
+    val patrolMaxX: Float,
+    var vx: Float,
+    var hp: Int,
+    var maxHp: Int,
+    val aggroRange: Float,
+    val isRanged: Boolean,
+    val isBoss: Boolean = false,
+    var hitFlash: Int = 0,
+    var attackCooldown: Int = 0,
+    var facing: Float = -1f
+)
+
+private data class Projectile(
+    var x: Float,
+    var y: Float,
+    val vx: Float,
+    val vy: Float,
+    val fromPlayer: Boolean,
+    val damage: Int,
+    var life: Int = 110
+)
+
+private data class Particle(
+    var x: Float,
+    var y: Float,
+    var vx: Float,
+    var vy: Float,
+    val color: Int,
+    var life: Int
+)
+
+private data class SlashEffect(
+    var x: Float,
+    var y: Float,
+    val dir: Float,
+    var life: Int
+)
 
 class GameView(
     context: Context,
-    val state: GameState,
-    private val onStateChanged: () -> Unit,
-    private val onOpenShop: () -> Unit
+    initialState: GameState,
+    private val level: Int = 1,
+    private val onScoreChanged: (Int) -> Unit = {},
+    private val onLevelComplete: (Int, Int) -> Unit = { _, _ -> },
+    private val onGameOver: (Int) -> Unit = {}
 ) : SurfaceView(context), SurfaceHolder.Callback, Runnable {
 
     private var thread: Thread? = null
     @Volatile private var running = false
-    private var tick = 0f
-    private var cameraScroll = 0f
+    private var state: GameState = initialState
+    private var finishedNotified = false
 
-    private var playerX = 180f
-    private var playerY = 0f
-    private var playerVy = 0f
-    private var groundY = 0f
-    private var facingRight = true
-    private var lastShotMs = 0L
-    private var empCharges = 2
-    private var levelConfig = LevelGenerator.generate(state.currentLevel)
-    private var remainingToSpawn = 0
-    private var spawnTimer = 0f
-    private var levelBannerTimer = 2.5f
-
-    private val bullets = mutableListOf<Bullet>()
-    private val enemies = mutableListOf<EnemyEntity>()
-    private val pickups = mutableListOf<Pickup>()
-    private val explosions = mutableListOf<Explosion>()
-    private val vfx = VisualEffects()
-
-    private var moveLeft = false
-    private var moveRight = false
-    private var fireHeld = false
-
-    private val shadiSprite: Bitmap? by lazy { loadSprite("sprites/shadi_idle.png") }
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE
-        textSize = 36f
-        isFakeBoldText = true
-    }
+    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+    private val worldWidth = 4200f
+    private val groundY = 760f
+    private var cameraX = 0f
+    private var shakeFrames = 0
+
+    // Shadi stats
+    private var px = 140f
+    private var py = groundY - 96f
+    private val pw = 64f
+    private val ph = 96f
+    private var vx = 0f
+    private var vy = 0f
+    private var facing = 1f
+    private var jumpsLeft = 2
+    private var hp = 120
+    private val maxHp = 120
+    private var energy = 100
+    private val maxEnergy = 100
+    private var invulnFrames = 0
+    private var dashFrames = 0
+    private var dashCooldown = 0
+    private var attackCooldown = 0
+    private var rangedCooldown = 0
+    private var comboCount = 0
+    private var comboTimer = 0
+    private var score = 0
+    private var animTick = 0f
+
+    // Optional drawable sprites
+    private val shadiBmp: Bitmap? = loadDrawableBitmap("shadi_sprite")
+    private val enemyBmp: Bitmap? = loadDrawableBitmap("enemy_sprite")
+    private val bossBmp: Bitmap? = loadDrawableBitmap("boss_sprite")
+
+    // Entities
+    private val platforms = mutableListOf<Platform>()
+    private val spikes = mutableListOf<Spike>()
+    private val coins = mutableListOf<Coin>()
+    private val enemies = mutableListOf<Enemy>()
+    private val projectiles = mutableListOf<Projectile>()
+    private val particles = mutableListOf<Particle>()
+    private val slashes = mutableListOf<SlashEffect>()
+    private val goalRect = RectF(worldWidth - 210f, groundY - 210f, worldWidth - 75f, groundY)
+
+    // Controls
+    private var moveLeftHeld = false
+    private var moveRightHeld = false
+    private val leftBtn = RectF()
+    private val rightBtn = RectF()
+    private val jumpBtn = RectF()
+    private val dashBtn = RectF()
+    private val meleeBtn = RectF()
+    private val rangedBtn = RectF()
+    private val pauseBtn = RectF()
 
     init {
         holder.addCallback(this)
-        loadLevel(state.currentLevel)
+        setupLevel(level)
     }
 
-    private fun loadSprite(assetPath: String): Bitmap? {
-        return try {
-            val opts = BitmapFactory.Options().apply { inScaled = false }
-            context.assets.open(assetPath).use { BitmapFactory.decodeStream(it, null, opts) }
-        } catch (_: Exception) {
-            null
-        }
+    private fun loadDrawableBitmap(name: String): Bitmap? {
+        val id = resources.getIdentifier(name, "drawable", context.packageName)
+        if (id == 0) return null
+        return runCatching { BitmapFactory.decodeResource(resources, id) }.getOrNull()
     }
 
-    fun loadLevel(levelNum: Int) {
-        state.currentLevel = levelNum.coerceIn(1, LevelGenerator.TOTAL_LEVELS)
-        levelConfig = LevelGenerator.generate(state.currentLevel)
+    private fun setupLevel(lvl: Int) {
+        platforms.clear()
+        spikes.clear()
+        coins.clear()
         enemies.clear()
-        bullets.clear()
-        pickups.clear()
-        explosions.clear()
-        remainingToSpawn = levelConfig.enemyCount
-        spawnTimer = 0.5f
-        levelBannerTimer = 2.5f
-        state.hp = state.maxHp
-        playerX = 180f
-        playerVy = 0f
+        projectiles.clear()
+        particles.clear()
+        slashes.clear()
+
+        px = 140f
+        py = groundY - ph
+        vx = 0f
+        vy = 0f
+        hp = maxHp
+        energy = maxEnergy
+        jumpsLeft = 2
+        score = 0
+        comboCount = 0
+        comboTimer = 0
+        cameraX = 0f
+        shakeFrames = 0
+        finishedNotified = false
+        state = GameState.PLAYING
+
+        platforms.addAll(
+            listOf(
+                Platform(RectF(420f, groundY - 155f, 790f, groundY - 120f)),
+                Platform(RectF(960f, groundY - 250f, 1360f, groundY - 215f)),
+                Platform(RectF(1580f, groundY - 175f, 1980f, groundY - 140f)),
+                Platform(RectF(2240f, groundY - 270f, 2660f, groundY - 235f)),
+                Platform(RectF(2860f, groundY - 180f, 3260f, groundY - 145f)),
+                Platform(RectF(3420f, groundY - 240f, 3760f, groundY - 205f))
+            )
+        )
+
+        spikes.addAll(
+            listOf(
+                Spike(RectF(860f, groundY - 28f, 940f, groundY)),
+                Spike(RectF(2040f, groundY - 28f, 2130f, groundY)),
+                Spike(RectF(3290f, groundY - 28f, 3380f, groundY))
+            )
+        )
+
+        for (i in 0 until 14) {
+            val cx = 300f + i * 260f
+            val cy = if (i % 2 == 0) groundY - 290f else groundY - 110f
+            coins.add(Coin(cx, cy))
+        }
+
+        val scaleHp = 45 + (lvl - 1) * 18
+        val spans = listOf(
+            520f..840f,
+            1050f..1490f,
+            1620f..2010f,
+            2200f..2650f,
+            2740f..3220f,
+            3420f..3760f
+        )
+
+        spans.forEachIndexed { idx, span ->
+            val ranged = idx % 2 == 1
+            enemies.add(
+                Enemy(
+                    x = (span.first + span.last) * 0.5f,
+                    y = groundY - 90f,
+                    w = 64f,
+                    h = 90f,
+                    patrolMinX = span.first,
+                    patrolMaxX = span.last,
+                    vx = if (idx % 2 == 0) 2.5f else -2.5f,
+                    hp = scaleHp,
+                    maxHp = scaleHp,
+                    aggroRange = if (ranged) 430f else 290f,
+                    isRanged = ranged
+                )
+            )
+        }
+
+        // Boss at the end of every level
+        val bossHp = 200 + lvl * 75
+        enemies.add(
+            Enemy(
+                x = worldWidth - 520f,
+                y = groundY - 150f,
+                w = 116f,
+                h = 150f,
+                patrolMinX = worldWidth - 880f,
+                patrolMaxX = worldWidth - 260f,
+                vx = -2.2f,
+                hp = bossHp,
+                maxHp = bossHp,
+                aggroRange = 640f,
+                isRanged = true,
+                isBoss = true
+            )
+        )
+    }
+
+    fun resumeGame() {
+        if (state == GameState.PAUSED) state = GameState.PLAYING
+        if (running) return
+        running = true
+        thread = Thread(this, "ShadiFinalLoop").also { it.start() }
+    }
+
+    fun pauseGame() {
+        running = false
+        if (state == GameState.PLAYING) state = GameState.PAUSED
+        runCatching { thread?.join(300) }
+        thread = null
+    }
+
+    fun togglePause() {
+        state = if (state == GameState.PLAYING) GameState.PAUSED else GameState.PLAYING
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
-        running = true
-        thread = Thread(this).also { it.start() }
-    }
-
-    override fun surfaceDestroyed(holder: SurfaceHolder) {
-        running = false
-        thread?.join()
+        updateControlLayout(width.toFloat(), height.toFloat())
+        resumeGame()
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-        groundY = height * 0.78f
-        if (playerY == 0f) playerY = groundY
+        updateControlLayout(width.toFloat(), height.toFloat())
+    }
+
+    override fun surfaceDestroyed(holder: SurfaceHolder) {
+        pauseGame()
+    }
+
+    private fun updateControlLayout(w: Float, h: Float) {
+        val pad = 26f
+        val size = min(148f, h * 0.19f)
+        val bottomY = h - pad
+
+        leftBtn.set(pad, bottomY - size, pad + size, bottomY)
+        rightBtn.set(pad + size + 22f, bottomY - size, pad + size * 2f + 22f, bottomY)
+
+        meleeBtn.set(w - pad - size, bottomY - size, w - pad, bottomY)
+        rangedBtn.set(w - pad - size * 2f - 24f, bottomY - size, w - pad - size - 24f, bottomY)
+        jumpBtn.set(w - pad - size, bottomY - size * 2f - 22f, w - pad, bottomY - size - 22f)
+        dashBtn.set(w - pad - size * 2f - 24f, bottomY - size * 2f - 22f, w - pad - size - 24f, bottomY - size - 22f)
+
+        pauseBtn.set(w - 180f, 24f, w - 28f, 104f)
     }
 
     override fun run() {
-        var lastTime = System.nanoTime()
+        val frameMs = 16L
         while (running) {
-            val now = System.nanoTime()
-            val dt = ((now - lastTime) / 1_000_000_000f).coerceAtMost(0.05f)
-            lastTime = now
-
-            update(dt)
-            render()
+            val t0 = System.currentTimeMillis()
+            if (state == GameState.PLAYING) {
+                updateSimulation()
+            }
+            renderFrame()
+            val dt = System.currentTimeMillis() - t0
+            runCatching { Thread.sleep(max(1L, frameMs - dt)) }
         }
     }
 
-    private fun update(dt: Float) {
-        if (width == 0 || height == 0) return
-        tick += dt * 5f
-        if (levelBannerTimer > 0f) levelBannerTimer -= dt
-        vfx.update(dt)
-
-        val speed = 380f
-        if (moveLeft) {
-            playerX -= speed * dt
-            facingRight = false
-            cameraScroll = (cameraScroll - 140f * dt).coerceAtLeast(0f)
+    private fun spawnBurst(x: Float, y: Float, color: Int, count: Int) {
+        for (i in 0 until count) {
+            val angle = (i.toFloat() / max(1, count)) * 6.28f
+            val speed = 3f + (i % 5) * 1.4f
+            particles.add(
+                Particle(
+                    x = x,
+                    y = y,
+                    vx = kotlin.math.cos(angle) * speed,
+                    vy = sin(angle) * speed - 2f,
+                    color = color,
+                    life = 18
+                )
+            )
         }
-        if (moveRight) {
-            playerX += speed * dt
-            facingRight = true
-            cameraScroll += 260f * dt
+    }
+
+    private fun updateSimulation() {
+        animTick += 0.28f
+        if (shakeFrames > 0) shakeFrames--
+        if (invulnFrames > 0) invulnFrames--
+        if (dashCooldown > 0) dashCooldown--
+        if (attackCooldown > 0) attackCooldown--
+        if (rangedCooldown > 0) rangedCooldown--
+        if (comboTimer > 0) {
+            comboTimer--
+            if (comboTimer == 0) comboCount = 0
         }
-        playerX = playerX.coerceIn(70f, width - 70f)
+        energy = min(maxEnergy, energy + 1)
 
-        playerVy += 1500f * dt
-        playerY += playerVy * dt
-        if (playerY >= groundY) {
-            playerY = groundY
-            playerVy = 0f
-        }
-
-        if (fireHeld) tryShoot()
-
-        if (remainingToSpawn > 0 && enemies.size < 6) {
-            spawnTimer -= dt
-            if (spawnTimer <= 0f) {
-                spawnEnemy()
-                remainingToSpawn--
-                spawnTimer = if (levelConfig.isFinalBoss) 999f else 1.4f
-            }
-        }
-
-        val bIter = bullets.iterator()
-        while (bIter.hasNext()) {
-            val b = bIter.next()
-            b.x += b.vx * dt
-            b.y += b.vy * dt
-            if (b.x < -80f || b.x > width + 80f || b.y < -80f || b.y > height + 80f) {
-                bIter.remove()
-                continue
-            }
-            if (b.fromPlayer) {
-                var hit = false
-                for (e in enemies) {
-                    if (hypot((b.x - e.x).toDouble(), (b.y - e.y).toDouble()) < 75.0) {
-                        e.hp -= b.damage
-                        hit = true
-                        vfx.spawnBurst(b.x, b.y, Color.rgb(80, 235, 255), count = 8, speed = 260f)
-                        if (b.isRocket) {
-                            explosions.add(Explosion(b.x, b.y, 130f))
-                            vfx.spawnBurst(b.x, b.y, Color.rgb(255, 140, 30), count = 26, speed = 520f)
-                            vfx.addShake(16f, 0.28f)
-                            for (other in enemies) {
-                                if (hypot((other.x - e.x).toDouble(), (other.y - e.y).toDouble()) < 160.0) {
-                                    other.hp -= b.damage / 2
-                                }
-                            }
-                        }
-                        break
-                    }
+        if (dashFrames > 0) {
+            dashFrames--
+            vx = facing * 21f
+            vy = 0f
+        } else {
+            val speed = 8.2f
+            vx = when {
+                moveLeftHeld -> {
+                    facing = -1f
+                    -speed
                 }
-                if (hit) bIter.remove()
-            } else {
-                if (hypot((b.x - playerX).toDouble(), (b.y - playerY).toDouble()) < 55.0) {
-                    state.takeDamage(b.damage)
-                    vfx.spawnBurst(playerX, playerY - 20f, Color.rgb(255, 65, 85), count = 12, speed = 300f)
-                    vfx.addShake(9f, 0.16f)
-                    bIter.remove()
-                    if (state.hp <= 0) {
-                        loadLevel(state.currentLevel)
-                        onStateChanged()
-                        return
-                    }
+                moveRightHeld -> {
+                    facing = 1f
+                    speed
+                }
+                else -> vx * 0.72f
+            }
+            vy += 1.2f
+        }
+
+        val prevBottom = py + ph
+        px = (px + vx).coerceIn(24f, worldWidth - pw - 24f)
+        py += vy
+
+        if (vy >= 0f) {
+            for (plat in platforms) {
+                val overlapX = px + pw > plat.rect.left + 8f && px < plat.rect.right - 8f
+                if (overlapX && prevBottom <= plat.rect.top + 20f && py + ph >= plat.rect.top) {
+                    py = plat.rect.top - ph
+                    vy = 0f
+                    jumpsLeft = 2
+                    break
                 }
             }
         }
 
+        if (py + ph >= groundY) {
+            py = groundY - ph
+            vy = 0f
+            jumpsLeft = 2
+        }
+
+        val playerRect = RectF(px, py, px + pw, py + ph)
+
+        // Spikes
+        for (spike in spikes) {
+            if (RectF.intersects(playerRect, spike.rect)) {
+                damagePlayer(18, if (facing > 0f) -10f else 10f)
+            }
+        }
+
+        // Coins
+        for (c in coins) {
+            if (!c.collected) {
+                val cRect = RectF(c.x - 24f, c.y - 24f, c.x + 24f, c.y + 24f)
+                if (RectF.intersects(playerRect, cRect)) {
+                    c.collected = true
+                    addScore(50)
+                    spawnBurst(c.x, c.y, Color.parseColor("#FACC15"), 6)
+                }
+            }
+        }
+
+        // Enemies AI
+        val pCenterX = px + pw * 0.5f
+        val pCenterY = py + ph * 0.5f
         val eIter = enemies.iterator()
         while (eIter.hasNext()) {
             val e = eIter.next()
-            val dir = if (playerX < e.x) -1f else 1f
-            val eSpeed = if (e.kind == EnemyKind.BOSS_CAPTAIN) 110f else 155f
-            if (abs(playerX - e.x) > 190f) e.x += dir * eSpeed * dt
-            e.y = if (e.kind == EnemyKind.DRONE) groundY - 140f else groundY
+            if (e.hitFlash > 0) e.hitFlash--
+            if (e.attackCooldown > 0) e.attackCooldown--
 
-            e.cooldown -= dt
-            if (e.cooldown <= 0f) {
-                e.cooldown = if (e.kind == EnemyKind.BOSS_CAPTAIN) 0.9f else 2.0f
-                val bVx = if (playerX < e.x) -520f else 520f
-                bullets.add(Bullet(e.x + dir * 40f, e.y - 10f, bVx, 0f, if (e.kind == EnemyKind.BOSS_CAPTAIN) 16 else 9, false))
-            }
+            val eCenterX = e.x + e.w * 0.5f
+            val dist = abs(pCenterX - eCenterX)
+            val inZone = pCenterX in (e.patrolMinX - 110f)..(e.patrolMaxX + 110f)
 
-            if (e.hp <= 0) {
-                val isBoss = e.kind == EnemyKind.BOSS_CAPTAIN
-                explosions.add(Explosion(e.x, e.y, if (isBoss) 220f else 85f))
-                vfx.spawnBurst(e.x, e.y, if (isBoss) Color.rgb(60, 180, 255) else Color.rgb(255, 190, 40), count = if (isBoss) 45 else 20, speed = 560f)
-                vfx.addShake(if (isBoss) 22f else 10f, if (isBoss) 0.45f else 0.2f)
-                pickups.add(Pickup(isHeart = false, x = e.x, y = groundY))
-                if (Random.nextFloat() < 0.25f) {
-                    pickups.add(Pickup(isHeart = true, x = e.x + 35f, y = groundY))
-                }
-                eIter.remove()
-            }
-        }
-
-        for (p in pickups) {
-            if (!p.collected && hypot((p.x - playerX).toDouble(), (p.y - playerY).toDouble()) < 75.0) {
-                p.collected = true
-                if (p.isHeart) {
-                    state.pickupHeart()
-                    vfx.spawnBurst(p.x, p.y, Color.rgb(245, 50, 90), count = 14, speed = 240f)
+            if (dist <= e.aggroRange && (e.isBoss || inZone)) {
+                e.facing = if (pCenterX >= eCenterX) 1f else -1f
+                if (e.isRanged && e.attackCooldown == 0 && dist > 140f) {
+                    val dir = e.facing
+                    projectiles.add(
+                        Projectile(
+                            x = eCenterX + dir * (e.w * 0.5f),
+                            y = e.y + e.h * 0.45f,
+                            vx = dir * (if (e.isBoss) 10.5f else 8.5f),
+                            vy = 0f,
+                            fromPlayer = false,
+                            damage = if (e.isBoss) 22 else 14
+                        )
+                    )
+                    e.attackCooldown = if (e.isBoss) 55 else 85
                 } else {
-                    state.coins += 25
-                    vfx.spawnBurst(p.x, p.y, Color.rgb(255, 215, 45), count = 14, speed = 240f)
+                    e.x = (e.x + e.facing * (if (e.isBoss) 4.2f else 3.6f)).coerceIn(e.patrolMinX, e.patrolMaxX - e.w)
                 }
-                onStateChanged()
-            }
-        }
-        pickups.removeAll { it.collected }
-
-        val exIter = explosions.iterator()
-        while (exIter.hasNext()) {
-            val ex = exIter.next()
-            ex.life -= dt
-            if (ex.life <= 0f) exIter.remove()
-        }
-
-        if (remainingToSpawn == 0 && enemies.isEmpty()) {
-            state.onLevelCleared(levelConfig)
-            onStateChanged()
-            if (state.finalBossDefeated && state.currentLevel == LevelGenerator.TOTAL_LEVELS) {
-                loadLevel(1)
             } else {
-                loadLevel(state.currentLevel)
-            }
-        }
-    }
-
-    private fun spawnEnemy() {
-        val kind = if (levelConfig.isFinalBoss) {
-            EnemyKind.BOSS_CAPTAIN
-        } else {
-            when (Random.nextInt(3)) {
-                0 -> EnemyKind.GRUNT
-                1 -> EnemyKind.DRONE
-                else -> EnemyKind.TANK
-            }
-        }
-        val spawnX = width - 90f
-        val spawnY = if (kind == EnemyKind.DRONE) groundY - 140f else groundY
-        enemies.add(EnemyEntity(kind, spawnX, spawnY, levelConfig.enemyHp, levelConfig.enemyHp))
-    }
-
-    private fun tryShoot() {
-        val now = System.currentTimeMillis()
-        val w = state.equippedWeapon
-        if (now - lastShotMs < w.fireCooldownMs) return
-        lastShotMs = now
-
-        val dir = if (facingRight) 1f else -1f
-        val speed = 920f
-        vfx.spawnBurst(playerX + dir * 48f, playerY - 15f, Color.rgb(255, 235, 130), count = 5, speed = 180f)
-        when (w) {
-            Weapon.SHOTGUN -> {
-                for (spread in listOf(-90f, 0f, 90f)) {
-                    bullets.add(Bullet(playerX + dir * 45f, playerY - 15f, dir * speed, spread, w.damage, true))
+                e.x += e.vx
+                if (e.x <= e.patrolMinX) {
+                    e.x = e.patrolMinX
+                    e.vx = abs(e.vx)
+                } else if (e.x + e.w >= e.patrolMaxX) {
+                    e.x = e.patrolMaxX - e.w
+                    e.vx = -abs(e.vx)
                 }
+                e.facing = if (e.vx >= 0f) 1f else -1f
             }
-            Weapon.ROCKET -> {
-                bullets.add(Bullet(playerX + dir * 45f, playerY - 15f, dir * (speed * 0.75f), 0f, w.damage, true, isRocket = true))
+
+            val eRect = RectF(e.x, e.y, e.x + e.w, e.y + e.h)
+            if (RectF.intersects(playerRect, eRect) && e.attackCooldown == 0) {
+                e.attackCooldown = 48
+                damagePlayer(if (e.isBoss) 24 else 14, if (pCenterX < eCenterX) -12f else 12f)
             }
-            else -> {
-                bullets.add(Bullet(playerX + dir * 45f, playerY - 15f, dir * speed, 0f, w.damage, true))
+        }
+
+        // Projectiles
+        val projIter = projectiles.iterator()
+        while (projIter.hasNext()) {
+            val pr = projIter.next()
+            pr.x += pr.vx
+            pr.y += pr.vy
+            pr.life--
+            if (pr.life <= 0 || pr.x < 0f || pr.x > worldWidth) {
+                projIter.remove()
+                continue
+            }
+            val prRect = RectF(pr.x - 16f, pr.y - 12f, pr.x + 16f, pr.y + 12f)
+            if (pr.fromPlayer) {
+                var hit = false
+                val iter = enemies.iterator()
+                while (iter.hasNext()) {
+                    val e = iter.next()
+                    if (RectF.intersects(prRect, RectF(e.x, e.y, e.x + e.w, e.y + e.h))) {
+                        damageEnemy(iter, e, pr.damage, if (pr.vx >= 0f) 1f else -1f)
+                        hit = true
+                        break
+                    }
+                }
+                if (hit) projIter.remove()
+            } else if (RectF.intersects(prRect, playerRect)) {
+                damagePlayer(pr.damage, if (pr.vx >= 0f) 10f else -10f)
+                projIter.remove()
+            }
+        }
+
+        // Slashes
+        val slashIter = slashes.iterator()
+        while (slashIter.hasNext()) {
+            val s = slashIter.next()
+            s.x += s.dir * 16f
+            s.life--
+            if (s.life <= 0) slashIter.remove()
+        }
+
+        // Particles
+        val partIter = particles.iterator()
+        while (partIter.hasNext()) {
+            val pt = partIter.next()
+            pt.x += pt.vx
+            pt.y += pt.vy
+            pt.vy += 0.35f
+            pt.life--
+            if (pt.life <= 0) partIter.remove()
+        }
+
+        // Goal portal (unlocked once boss is defeated)
+        val bossAlive = enemies.any { it.isBoss }
+        if (!bossAlive && RectF.intersects(playerRect, goalRect) && !finishedNotified) {
+            finishedNotified = true
+            addScore(300 * level)
+            state = GameState.VICTORY
+            post { onLevelComplete(level, score) }
+        }
+
+        val targetCam = (px - width * 0.34f).coerceIn(0f, max(0f, worldWidth - width))
+        cameraX += (targetCam - cameraX) * 0.14f
+    }
+
+    private fun damageEnemy(iter: MutableIterator<Enemy>, e: Enemy, dmg: Int, dir: Float) {
+        e.hp -= dmg
+        e.hitFlash = 8
+        e.x = (e.x + dir * (if (e.isBoss) 16f else 44f)).coerceIn(e.patrolMinX, e.patrolMaxX - e.w)
+        comboCount++
+        comboTimer = 110
+        shakeFrames = max(shakeFrames, 5)
+        spawnBurst(e.x + e.w * 0.5f, e.y + e.h * 0.5f, Color.parseColor("#F97316"), 8)
+        if (e.hp <= 0) {
+            addScore((if (e.isBoss) 500 else 120) + comboCount * 15)
+            spawnBurst(e.x + e.w * 0.5f, e.y + e.h * 0.5f, Color.parseColor("#EF4444"), 18)
+            iter.remove()
+        }
+    }
+
+    private fun damagePlayer(dmg: Int, knockVx: Float) {
+        if (invulnFrames > 0 || dashFrames > 0 || state != GameState.PLAYING) return
+        hp = max(0, hp - dmg)
+        invulnFrames = 38
+        shakeFrames = 10
+        vx = knockVx
+        vy = -8f
+        spawnBurst(px + pw * 0.5f, py + ph * 0.5f, Color.parseColor("#FF8A80"), 12)
+        if (hp <= 0 && !finishedNotified) {
+            finishedNotified = true
+            state = GameState.GAME_OVER
+            post { onGameOver(score) }
+        }
+    }
+
+    private fun addScore(points: Int) {
+        score += points
+        onScoreChanged(score)
+    }
+
+    private fun triggerJump() {
+        if (state != GameState.PLAYING) return
+        if (jumpsLeft > 0) {
+            vy = if (jumpsLeft == 2) -21.5f else -18.5f
+            jumpsLeft--
+        }
+    }
+
+    private fun triggerDash() {
+        if (state != GameState.PLAYING || dashCooldown > 0 || energy < 25) return
+        energy -= 25
+        dashFrames = 10
+        dashCooldown = 34
+        spawnBurst(px + pw * 0.5f, py + ph * 0.5f, Color.parseColor("#38BDF8"), 10)
+    }
+
+    private fun triggerMelee() {
+        if (state != GameState.PLAYING || attackCooldown > 0) return
+        attackCooldown = 16
+        val reachLeft = if (facing > 0f) px + pw * 0.3f else px - 135f
+        val hitBox = RectF(reachLeft, py - 12f, reachLeft + 135f + pw * 0.7f, py + ph + 12f)
+        slashes.add(SlashEffect(px + pw * 0.5f + facing * 48f, py + ph * 0.5f, facing, 8))
+
+        val iter = enemies.iterator()
+        while (iter.hasNext()) {
+            val e = iter.next()
+            if (RectF.intersects(hitBox, RectF(e.x, e.y, e.x + e.w, e.y + e.h))) {
+                damageEnemy(iter, e, 30 + min(25, comboCount * 3), facing)
             }
         }
     }
 
-    fun triggerEmp() {
-        if (empCharges <= 0) return
-        empCharges--
-        vfx.addShake(20f, 0.35f)
-        for (e in enemies) {
-            e.hp -= 180
-            explosions.add(Explosion(e.x, e.y, 120f))
-            vfx.spawnBurst(e.x, e.y, Color.rgb(80, 230, 255), count = 24, speed = 500f)
-        }
-        bullets.removeAll { !it.fromPlayer }
+    private fun triggerRanged() {
+        if (state != GameState.PLAYING || rangedCooldown > 0 || energy < 20) return
+        energy -= 20
+        rangedCooldown = 24
+        projectiles.add(
+            Projectile(
+                x = px + pw * 0.5f + facing * 42f,
+                y = py + ph * 0.45f,
+                vx = facing * 15f,
+                vy = 0f,
+                fromPlayer = true,
+                damage = 22
+            )
+        )
     }
 
-    private fun render() {
-        val canvas = holder.lockCanvas() ?: return
+    private fun renderFrame() {
+        val canvas: Canvas = holder.lockCanvas() ?: return
         try {
-            vfx.drawParallaxBackground(canvas, width, height, groundY, cameraScroll, state.currentLevel)
+            val w = canvas.width.toFloat()
+            val h = canvas.height.toFloat()
+            val scaleY = h / 960f
+
+            // Parallax sky
+            val sky = LinearGradient(
+                0f, 0f, 0f, h,
+                Color.parseColor("#090E1A"),
+                Color.parseColor("#1E3A5F"),
+                Shader.TileMode.CLAMP
+            )
+            paint.shader = sky
+            canvas.drawRect(0f, 0f, w, h, paint)
+            paint.shader = null
+
+            // Distant mountains (parallax 0.25)
+            paint.color = Color.parseColor("#132238")
+            val mOffset = -(cameraX * 0.25f) % 600f
+            var mx = mOffset - 600f
+            while (mx < w + 600f) {
+                canvas.drawRect(mx, h * 0.45f, mx + 260f, groundY * scaleY, paint)
+                mx += 340f
+            }
 
             canvas.save()
-            vfx.applyCameraShake(canvas)
+            val shakeX = if (shakeFrames > 0) ((shakeFrames % 3) - 1) * 9f else 0f
+            val shakeY = if (shakeFrames > 0) (((shakeFrames + 1) % 3) - 1) * 7f else 0f
+            canvas.scale(1f, scaleY)
+            canvas.translate(-cameraX + shakeX, shakeY)
 
-            for (p in pickups) {
-                if (p.isHeart) {
-                    vfx.drawGlowCircle(canvas, p.x, p.y, 16f, Color.rgb(245, 55, 95), Color.argb(130, 255, 60, 100))
-                    EnemyRenderer.drawHeart(canvas, p.x, p.y, 38f)
-                } else {
-                    vfx.drawGlowCircle(canvas, p.x, p.y, 14f, Color.rgb(255, 215, 45), Color.argb(130, 255, 210, 50))
-                    EnemyRenderer.drawCoin(canvas, p.x, p.y, 24f)
-                }
+            // Ground
+            paint.color = Color.parseColor("#0F172A")
+            canvas.drawRect(0f, groundY, worldWidth, 960f, paint)
+            paint.color = Color.parseColor("#38BDF8")
+            canvas.drawRect(0f, groundY, worldWidth, groundY + 10f, paint)
+
+            // Platforms
+            for (plat in platforms) {
+                paint.color = Color.parseColor("#334155")
+                canvas.drawRoundRect(plat.rect, 12f, 12f, paint)
+                paint.color = Color.parseColor("#7DD3FC")
+                canvas.drawRect(plat.rect.left, plat.rect.top, plat.rect.right, plat.rect.top + 6f, paint)
             }
 
-            drawShadi(canvas)
+            // Spikes
+            paint.color = Color.parseColor("#F43F5E")
+            for (sp in spikes) {
+                canvas.drawRect(sp.rect, paint)
+            }
 
+            // Goal portal
+            val bossAlive = enemies.any { it.isBoss }
+            paint.color = if (bossAlive) Color.parseColor("#475569") else Color.parseColor("#22C55E")
+            canvas.drawRoundRect(goalRect, 24f, 24f, paint)
+
+            // Coins
+            paint.color = Color.parseColor("#FACC15")
+            for (c in coins) {
+                if (!c.collected) canvas.drawCircle(c.x, c.y, 18f, paint)
+            }
+
+            // Enemies + Boss
             for (e in enemies) {
-                EnemyRenderer.drawEnemy(canvas, e.kind, e.x, e.y, 78f, tick)
-                val barW = if (e.kind == EnemyKind.BOSS_CAPTAIN) 220f else 80f
-                val ratio = (e.hp.toFloat() / e.maxHp.coerceAtLeast(1)).coerceIn(0f, 1f)
-                paint.color = Color.DKGRAY
-                canvas.drawRect(e.x - barW / 2, e.y - 115f, e.x + barW / 2, e.y - 98f, paint)
-                paint.color = Color.RED
-                canvas.drawRect(e.x - barW / 2, e.y - 115f, e.x - barW / 2 + barW * ratio, e.y - 98f, paint)
+                paint.color = Color.parseColor("#334155")
+                canvas.drawRect(e.patrolMinX, groundY + 15f, e.patrolMaxX, groundY + 21f, paint)
+
+                val rect = RectF(e.x, e.y, e.x + e.w, e.y + e.h)
+                val bmp = if (e.isBoss) bossBmp else enemyBmp
+                if (bmp != null) {
+                    canvas.drawBitmap(bmp, null, rect, paint)
+                } else {
+                    paint.color = when {
+                        e.hitFlash > 0 -> Color.WHITE
+                        e.isBoss -> Color.parseColor("#9333EA")
+                        e.isRanged -> Color.parseColor("#F97316")
+                        else -> Color.parseColor("#EF4444")
+                    }
+                    canvas.drawRoundRect(rect, 16f, 16f, paint)
+                }
+
+                // HP bar
+                val ratio = e.hp.toFloat() / max(1, e.maxHp)
+                paint.color = Color.parseColor("#1E293B")
+                canvas.drawRect(e.x, e.y - 18f, e.x + e.w, e.y - 8f, paint)
+                paint.color = if (e.isBoss) Color.parseColor("#E879F9") else Color.RED
+                canvas.drawRect(e.x, e.y - 18f, e.x + e.w * ratio, e.y - 8f, paint)
             }
 
-            for (b in bullets) {
-                when {
-                    b.isRocket -> vfx.drawGlowCircle(canvas, b.x, b.y, 15f, Color.rgb(255, 130, 30), Color.argb(180, 255, 90, 20))
-                    b.fromPlayer -> vfx.drawGlowCircle(canvas, b.x, b.y, 8f, Color.rgb(140, 245, 255), Color.argb(160, 40, 200, 255))
-                    else -> vfx.drawGlowCircle(canvas, b.x, b.y, 8f, Color.rgb(255, 110, 130), Color.argb(160, 240, 40, 70))
+            // Shadi
+            val blink = invulnFrames > 0 && (invulnFrames / 3) % 2 == 0
+            if (!blink) {
+                val bob = if (abs(vx) > 0.6f) sin(animTick).toFloat() * 4f else 0f
+                val pRect = RectF(px, py + bob, px + pw, py + ph + bob)
+                if (shadiBmp != null) {
+                    canvas.drawBitmap(shadiBmp, null, pRect, paint)
+                } else {
+                    paint.color = Color.parseColor("#38BDF8")
+                    canvas.drawRoundRect(pRect, 16f, 16f, paint)
+                    paint.color = Color.WHITE
+                    val eyeX = if (facing > 0f) px + pw - 22f else px + 8f
+                    canvas.drawRect(eyeX, py + 22f + bob, eyeX + 14f, py + 34f + bob, paint)
                 }
             }
 
-            for (ex in explosions) {
-                vfx.drawGlowCircle(canvas, ex.x, ex.y, ex.radius * (1.2f - ex.life) * 0.45f, Color.rgb(255, 220, 120), Color.argb(180, 255, 110, 20))
+            // Projectiles
+            for (pr in projectiles) {
+                paint.color = if (pr.fromPlayer) Color.parseColor("#38BDF8") else Color.parseColor("#FB7185")
+                canvas.drawOval(RectF(pr.x - 18f, pr.y - 10f, pr.x + 18f, pr.y + 10f), paint)
             }
 
-            vfx.drawParticles(canvas)
+            // Slashes
+            paint.color = Color.parseColor("#BAE6FD")
+            for (s in slashes) {
+                canvas.drawOval(RectF(s.x - 52f, s.y - 30f, s.x + 52f, s.y + 30f), paint)
+            }
+
+            // Particles
+            for (pt in particles) {
+                paint.color = pt.color
+                canvas.drawCircle(pt.x, pt.y, 7f, paint)
+            }
+
             canvas.restore()
 
-            vfx.drawHud(canvas, width, state.hp, state.maxHp, state.coins, state.currentLevel, tick)
-            if (levelBannerTimer > 0f) {
-                val title = if (levelConfig.isFinalBoss) "الزعيم الأخير! اهزمه لفتح اللعب الحر" else "المرحلة ${state.currentLevel}"
-                canvas.drawText(title, width * 0.32f, height * 0.25f, textPaint)
+            // HUD
+            textPaint.color = Color.WHITE
+            textPaint.textSize = 34f
+            val statusLabel = if (bossAlive) "اهزم الزعيم لفتح البوابة" else "ادخل البوابة الخضراء!"
+            canvas.drawText("مرحلة $level | نقاط $score | $statusLabel", 28f, 62f, textPaint)
+
+            if (comboCount > 1) {
+                textPaint.color = Color.parseColor("#FACC15")
+                canvas.drawText("COMBO x$comboCount", 28f, 152f, textPaint)
             }
 
-            drawControls(canvas)
+            // HP & Energy bars
+            paint.color = Color.parseColor("#334155")
+            canvas.drawRect(28f, 80f, 348f, 108f, paint)
+            paint.color = Color.parseColor("#22C55E")
+            canvas.drawRect(28f, 80f, 28f + 320f * (hp.toFloat() / maxHp), 108f, paint)
+
+            paint.color = Color.parseColor("#1E293B")
+            canvas.drawRect(28f, 114f, 268f, 132f, paint)
+            paint.color = Color.parseColor("#0EA5E9")
+            canvas.drawRect(28f, 114f, 28f + 240f * (energy.toFloat() / maxEnergy), 132f, paint)
+
+            // Touch buttons
+            drawPad(canvas, leftBtn, "◀", if (moveLeftHeld) "#475569" else "#1E293B")
+            drawPad(canvas, rightBtn, "▶", if (moveRightHeld) "#475569" else "#1E293B")
+            drawPad(canvas, jumpBtn, "نط", "#0284C7")
+            drawPad(canvas, dashBtn, "داش", "#0D9488")
+            drawPad(canvas, meleeBtn, "ضربة", "#DC2626")
+            drawPad(canvas, rangedBtn, "طاقة", "#7C3AED")
+            drawPad(canvas, pauseBtn, if (state == GameState.PAUSED) "متابعة" else "إيقاف", "#334155")
         } finally {
             holder.unlockCanvasAndPost(canvas)
         }
     }
 
-    private fun drawShadi(canvas: Canvas) {
-        val sprite = shadiSprite
-        if (sprite != null) {
-            val targetH = 160f
-            val aspect = sprite.width.toFloat() / sprite.height.coerceAtLeast(1)
-            val targetW = targetH * aspect
-            canvas.save()
-            val scaleX = if (facingRight) 1f else -1f
-            canvas.scale(scaleX, 1f, playerX, playerY)
-            val dst = RectF(playerX - targetW / 2f, playerY - targetH + 45f, playerX + targetW / 2f, playerY + 45f)
-            canvas.drawBitmap(sprite, null, dst, paint)
-            canvas.restore()
-        } else {
-            paint.color = when (state.equippedOutfit) {
-                Outfit.DOOM_TEE -> Color.rgb(0, 175, 195)
-                Outfit.BLUE_CAPTAIN -> Color.rgb(30, 110, 235)
-                Outfit.TITAN_ARMOR -> Color.rgb(160, 175, 195)
-            }
-            canvas.drawRoundRect(RectF(playerX - 35f, playerY - 75f, playerX + 35f, playerY + 45f), 16f, 16f, paint)
-            paint.color = Color.rgb(235, 185, 145)
-            canvas.drawCircle(playerX, playerY - 102f, 30f, paint)
-        }
-    }
+    private fun drawPad(canvas: Canvas, rect: RectF, label: String, colorHex: String) {
+        paint.color = Color.parseColor(colorHex)
+        paint.alpha = 190
+        canvas.drawRoundRect(rect, 26f, 26f, paint)
+        paint.alpha = 255
 
-    private fun drawControls(canvas: Canvas) {
-        val h = height.toFloat()
-        val w = width.toFloat()
-        paint.color = Color.argb(120, 255, 255, 255)
-        canvas.drawCircle(130f, h - 140f, 70f, paint)
-        canvas.drawCircle(300f, h - 140f, 70f, paint)
-        canvas.drawCircle(w - 300f, h - 140f, 70f, paint)
-        paint.color = Color.argb(170, 255, 80, 50)
-        canvas.drawCircle(w - 130f, h - 140f, 82f, paint)
-        paint.color = Color.argb(170, 255, 205, 30)
-        canvas.drawRoundRect(RectF(w - 250f, 25f, w - 30f, 95f), 18f, 18f, paint)
-        canvas.drawText("المتجر", w - 185f, 70f, Paint(textPaint).apply { color = Color.BLACK; textSize = 30f })
+        textPaint.color = Color.WHITE
+        textPaint.textSize = 34f
+        textPaint.textAlign = Paint.Align.CENTER
+        canvas.drawText(label, rect.centerX(), rect.centerY() + 12f, textPaint)
+        textPaint.textAlign = Paint.Align.LEFT
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        val x = event.x
-        val y = event.y
-        val w = width.toFloat()
-        val h = height.toFloat()
+        val action = event.actionMasked
+        val idx = event.actionIndex
+        val x = event.getX(idx)
+        val y = event.getY(idx)
 
-        when (event.actionMasked) {
+        when (action) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
-                if (x in (w - 250f)..(w - 30f) && y in 25f..95f) {
-                    onOpenShop()
-                    return true
+                when {
+                    pauseBtn.contains(x, y) -> togglePause()
+                    leftBtn.contains(x, y) -> moveLeftHeld = true
+                    rightBtn.contains(x, y) -> moveRightHeld = true
+                    jumpBtn.contains(x, y) -> triggerJump()
+                    dashBtn.contains(x, y) -> triggerDash()
+                    meleeBtn.contains(x, y) -> triggerMelee()
+                    rangedBtn.contains(x, y) -> triggerRanged()
                 }
-                if (hypot((x - 130f).toDouble(), (y - (h - 140f)).toDouble()) < 85) moveLeft = true
-                if (hypot((x - 300f).toDouble(), (y - (h - 140f)).toDouble()) < 85) moveRight = true
-                if (hypot((x - (w - 300f)).toDouble(), (y - (h - 140f)).toDouble()) < 85 && playerY >= groundY - 2f) {
-                    playerVy = -680f
-                }
-                if (hypot((x - (w - 130f)).toDouble(), (y - (h - 140f)).toDouble()) < 95) fireHeld = true
+                return true
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_CANCEL -> {
-                moveLeft = false
-                moveRight = false
-                fireHeld = false
+                recomputeDirs(event, idx)
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                recomputeDirs(event, -1)
+                return true
             }
         }
-        return true
+        return super.onTouchEvent(event)
+    }
+
+    private fun recomputeDirs(event: MotionEvent, ignoreIdx: Int) {
+        var left = false
+        var right = false
+        for (i in 0 until event.pointerCount) {
+            if (i == ignoreIdx && (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_POINTER_UP)) {
+                continue
+            }
+            val tx = event.getX(i)
+            val ty = event.getY(i)
+            if (leftBtn.contains(tx, ty)) left = true
+            if (rightBtn.contains(tx, ty)) right = true
+        }
+        moveLeftHeld = left
+        moveRightHeld = right
     }
 }
