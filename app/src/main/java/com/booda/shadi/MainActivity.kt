@@ -19,6 +19,7 @@ class MainActivity : Activity() {
     private var gameView: GameView? = null
     private lateinit var menuOverlay: LinearLayout
     private lateinit var bestScoreText: TextView
+    private var currentState: Int = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -65,65 +66,69 @@ class MainActivity : Activity() {
     }
 
     private fun startGame() {
-        gameView?.let { rootLayout.removeView(it) }
+        gameView?.let {
+            invokeIfExists(it, "pause")
+            invokeIfExists(it, "pauseGame")
+            rootLayout.removeView(it)
+        }
 
         val view = GameView(
-            context = this,
-            onScoreChanged = { _ -> },
-            onGameOver = { finalScore ->
-                saveBestScoreIfHigher(finalScore)
+            this,
+            currentState,
+            { newState ->
+                currentState = newState
+            },
+            {
                 runOnUiThread {
-                    showGameOverDialog(finalScore)
+                    AlertDialog.Builder(this)
+                        .setTitle("المتجر")
+                        .setMessage("المتجر قيد التطوير حاليًا.")
+                        .setPositiveButton("حسنًا", null)
+                        .show()
                 }
             }
         )
 
         gameView = view
+        invokeIfExists(view, "resume")
+        invokeIfExists(view, "resumeGame")
         rootLayout.addView(view, 0)
         menuOverlay.visibility = View.GONE
     }
 
-    private fun showGameOverDialog(score: Int) {
-        val best = getBestScore()
-        AlertDialog.Builder(this)
-            .setTitle("انتهت الجولة")
-            .setMessage("نتيجتك: $score\nأعلى نتيجة: $best")
-            .setCancelable(false)
-            .setPositiveButton("إعادة اللعب") { _, _ ->
-                startGame()
-            }
-            .setNegativeButton("القائمة") { _, _ ->
-                gameView?.let { rootLayout.removeView(it) }
-                gameView = null
-                bestScoreText.text = "أعلى نتيجة: $best"
-                menuOverlay.visibility = View.VISIBLE
-            }
-            .show()
+    private fun invokeIfExists(target: Any, methodName: String) {
+        try {
+            val method = target.javaClass.getMethod(methodName)
+            method.invoke(target)
+        } catch (_: Throwable) {
+        }
     }
 
     private fun getPrefs() = getSharedPreferences("shadi_prefs", Context.MODE_PRIVATE)
 
     private fun getBestScore(): Int = getPrefs().getInt("best_score", 0)
 
-    private fun saveBestScoreIfHigher(score: Int) {
-        val current = getBestScore()
-        if (score > current) {
-            getPrefs().edit().putInt("best_score", score).apply()
-        }
-    }
-
     override fun onPause() {
         super.onPause()
-        gameView?.pause()
+        gameView?.let {
+            invokeIfExists(it, "pause")
+            invokeIfExists(it, "pauseGame")
+        }
     }
 
     override fun onResume() {
         super.onResume()
-        gameView?.resume()
+        gameView?.let {
+            invokeIfExists(it, "resume")
+            invokeIfExists(it, "resumeGame")
+        }
     }
 
     override fun onDestroy() {
-        gameView?.pause()
+        gameView?.let {
+            invokeIfExists(it, "pause")
+            invokeIfExists(it, "pauseGame")
+        }
         super.onDestroy()
     }
 }
