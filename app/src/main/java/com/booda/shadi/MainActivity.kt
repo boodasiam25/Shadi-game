@@ -11,6 +11,7 @@ import android.view.WindowManager
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 
 class MainActivity : Activity() {
@@ -24,78 +25,106 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-
-        rootLayout = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#10131A"))
+        Thread.setDefaultUncaughtExceptionHandler { _, throwable ->
+            val stack = throwable.stackTraceToString()
+            runOnUiThread {
+                showCrashScreen(stack)
+            }
         }
 
-        menuOverlay = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setPadding(48, 48, 48, 48)
+        try {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+            rootLayout = FrameLayout(this).apply {
+                setBackgroundColor(Color.parseColor("#10131A"))
+            }
+
+            menuOverlay = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setPadding(48, 48, 48, 48)
+            }
+
+            val titleText = TextView(this).apply {
+                text = "شادي يقاتل الأعداء"
+                textSize = 30f
+                setTextColor(Color.WHITE)
+                gravity = Gravity.CENTER
+            }
+
+            bestScoreText = TextView(this).apply {
+                text = "أعلى نتيجة: ${getBestScore()}"
+                textSize = 18f
+                setTextColor(Color.parseColor("#90CAF9"))
+                gravity = Gravity.CENTER
+                setPadding(0, 16, 0, 32)
+            }
+
+            val startButton = Button(this).apply {
+                text = "ابدأ اللعب"
+                textSize = 20f
+                setOnClickListener { startGame() }
+            }
+
+            menuOverlay.addView(titleText)
+            menuOverlay.addView(bestScoreText)
+            menuOverlay.addView(startButton)
+
+            rootLayout.addView(menuOverlay)
+            setContentView(rootLayout)
+        } catch (t: Throwable) {
+            showCrashScreen(t.stackTraceToString())
         }
+    }
 
-        val titleText = TextView(this).apply {
-            text = "شادي يقاتل الأعداء"
-            textSize = 30f
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
+    private fun showCrashScreen(details: String) {
+        val scroll = ScrollView(this)
+        val tv = TextView(this).apply {
+            text = details
+            textSize = 12f
+            setTextColor(Color.parseColor("#FF8A80"))
+            setBackgroundColor(Color.parseColor("#121212"))
+            setPadding(24, 24, 24, 24)
         }
-
-        bestScoreText = TextView(this).apply {
-            text = "أعلى نتيجة: ${getBestScore()}"
-            textSize = 18f
-            setTextColor(Color.parseColor("#90CAF9"))
-            gravity = Gravity.CENTER
-            setPadding(0, 16, 0, 32)
-        }
-
-        val startButton = Button(this).apply {
-            text = "ابدأ اللعب"
-            textSize = 20f
-            setOnClickListener { startGame() }
-        }
-
-        menuOverlay.addView(titleText)
-        menuOverlay.addView(bestScoreText)
-        menuOverlay.addView(startButton)
-
-        rootLayout.addView(menuOverlay)
-        setContentView(rootLayout)
+        scroll.addView(tv)
+        setContentView(scroll)
     }
 
     private fun startGame() {
-        gameView?.let {
-            invokeIfExists(it, "pause")
-            invokeIfExists(it, "pauseGame")
-            rootLayout.removeView(it)
-        }
-
-        val view = GameView(
-            this,
-            currentState,
-            {
-                runOnUiThread {
-                    bestScoreText.text = "أعلى نتيجة: ${getBestScore()}"
-                }
-            },
-            {
-                runOnUiThread {
-                    AlertDialog.Builder(this)
-                        .setTitle("المتجر")
-                        .setMessage("المتجر قيد التطوير حاليًا.")
-                        .setPositiveButton("حسنًا", null)
-                        .show()
-                }
+        try {
+            gameView?.let {
+                invokeIfExists(it, "pause")
+                invokeIfExists(it, "pauseGame")
+                rootLayout.removeView(it)
             }
-        )
 
-        gameView = view
-        invokeIfExists(view, "resume")
-        invokeIfExists(view, "resumeGame")
-        rootLayout.addView(view, 0)
-        menuOverlay.visibility = View.GONE
+            val view = GameView(
+                this,
+                currentState,
+                {
+                    runOnUiThread {
+                        bestScoreText.text = "أعلى نتيجة: ${getBestScore()}"
+                    }
+                },
+                {
+                    runOnUiThread {
+                        AlertDialog.Builder(this)
+                            .setTitle("المتجر")
+                            .setMessage("المتجر قيد التطوير حاليًا.")
+                            .setPositiveButton("حسنًا", null)
+                            .show()
+                    }
+                }
+            )
+
+            gameView = view
+            invokeIfExists(view, "resume")
+            invokeIfExists(view, "resumeGame")
+            rootLayout.addView(view, 0)
+            menuOverlay.visibility = View.GONE
+        } catch (t: Throwable) {
+            showCrashScreen(t.stackTraceToString())
+        }
     }
 
     private fun invokeIfExists(target: Any, methodName: String) {
