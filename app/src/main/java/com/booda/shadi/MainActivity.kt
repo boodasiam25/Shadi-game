@@ -1,187 +1,129 @@
 package com.booda.shadi
 
+import android.app.Activity
 import android.app.AlertDialog
+import android.content.Context
+import android.graphics.Color
 import android.os.Bundle
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
+import android.widget.Button
 import android.widget.FrameLayout
-import androidx.appcompat.app.AppCompatActivity
+import android.widget.LinearLayout
+import android.widget.TextView
 
-class MainActivity : AppCompatActivity() {
+class MainActivity : Activity() {
 
-    private lateinit var state: GameState
-    private lateinit var gameView: GameView
+    private lateinit var rootLayout: FrameLayout
+    private var gameView: GameView? = null
+    private lateinit var menuOverlay: LinearLayout
+    private lateinit var bestScoreText: TextView
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        state = loadState()
 
-        val root = FrameLayout(this)
-        gameView = GameView(
-            context = this,
-            state = state,
-            onStateChanged = { saveState() },
-            onOpenShop = { runOnUiThread { showShopDialog() } }
-        )
-        root.addView(gameView)
-        setContentView(root)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+        rootLayout = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#10131A"))
+        }
+
+        menuOverlay = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(48, 48, 48, 48)
+        }
+
+        val titleText = TextView(this).apply {
+            text = "شادي يقاتل الأعداء"
+            textSize = 30f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+        }
+
+        bestScoreText = TextView(this).apply {
+            text = "أعلى نتيجة: ${getBestScore()}"
+            textSize = 18f
+            setTextColor(Color.parseColor("#90CAF9"))
+            gravity = Gravity.CENTER
+            setPadding(0, 16, 0, 32)
+        }
+
+        val startButton = Button(this).apply {
+            text = "ابدأ اللعب"
+            textSize = 20f
+            setOnClickListener { startGame() }
+        }
+
+        menuOverlay.addView(titleText)
+        menuOverlay.addView(bestScoreText)
+        menuOverlay.addView(startButton)
+
+        rootLayout.addView(menuOverlay)
+        setContentView(rootLayout)
     }
 
-    private fun showShopDialog() {
-        val items = mutableListOf<String>()
-        val actions = mutableListOf<() -> Unit>()
+    private fun startGame() {
+        gameView?.let { rootLayout.removeView(it) }
 
-        for (w in Weapon.entries) {
-            val tag = if (w in state.ownedWeapons) "تجهيز" else "${w.price} كوينز"
-            items.add("سلاح: ${w.title} ($tag)")
-            actions.add {
-                state.buyWeapon(w)
-                saveState()
+        val view = GameView(
+            context = this,
+            onScoreChanged = { _ -> },
+            onGameOver = { finalScore ->
+                saveBestScoreIfHigher(finalScore)
+                runOnUiThread {
+                    showGameOverDialog(finalScore)
+                }
             }
-        }
-        for (o in Outfit.entries) {
-            val tag = if (o in state.ownedOutfits) "تجهيز" else "${o.price} كوينز"
-            items.add("لبس: ${o.title} ($tag)")
-            actions.add {
-                state.buyOutfit(o)
-                saveState()
-            }
-        }
-        items.add("موجة صدمة EMP (فوري)")
-        actions.add { gameView.triggerEmp() }
+        )
 
+        gameView = view
+        rootLayout.addView(view, 0)
+        menuOverlay.visibility = View.GONE
+    }
+
+    private fun showGameOverDialog(score: Int) {
+        val best = getBestScore()
         AlertDialog.Builder(this)
-            .setTitle("متجر شادي | الكوينز: ${state.coins}")
-            .setItems(items.toTypedArray()) { _, which -> actions[which]() }
-            .setNegativeButton("إغلاق", null)
+            .setTitle("انتهت الجولة")
+            .setMessage("نتيجتك: $score\nأعلى نتيجة: $best")
+            .setCancelable(false)
+            .setPositiveButton("إعادة اللعب") { _, _ ->
+                startGame()
+            }
+            .setNegativeButton("القائمة") { _, _ ->
+                gameView?.let { rootLayout.removeView(it) }
+                gameView = null
+                bestScoreText.text = "أعلى نتيجة: $best"
+                menuOverlay.visibility = View.VISIBLE
+            }
             .show()
     }
 
-    private fun saveState() {
-        getSharedPreferences("shadi_save", MODE_PRIVATE).edit()
-            .putInt("coins", state.coins)
-            .putInt("hp", state.hp)
-            .putInt("currentLevel", state.currentLevel)
-            .putInt("unlockedLevel", state.unlockedLevel)
-            .putBoolean("finalBossDefeated", state.finalBossDefeated)
-            .putString("weapon", state.equippedWeapon.name)
-            .putString("outfit", state.equippedOutfit.name)
-            .putStringSet("ownedWeapons", state.ownedWeapons.map { it.name }.toSet())
-            .putStringSet("ownedOutfits", state.ownedOutfits.map { it.name }.toSet())
-            .apply()
-    }
+    private fun getPrefs() = getSharedPreferences("shadi_prefs", Context.MODE_PRIVATE)
 
-    private fun loadState(): GameState {
-        val prefs = getSharedPreferences("shadi_save", MODE_PRIVATE)
-        val weapon = runCatching { Weapon.valueOf(prefs.getString("weapon", "PISTOL")!!) }.getOrDefault(Weapon.PISTOL)
-        val outfit = runCatching { Outfit.valueOf(prefs.getString("outfit", "DOOM_TEE")!!) }.getOrDefault(Outfit.DOOM_TEE)
-        val ownedW = prefs.getStringSet("ownedWeapons", setOf("PISTOL"))!!
-            .mapNotNull { runCatching { Weapon.valueOf(it) }.getOrNull() }.toMutableSet()
-        val ownedO = prefs.getStringSet("ownedOutfits", setOf("DOOM_TEE"))!!
-            .mapNotNull { runCatching { Outfit.valueOf(it) }.getOrNull() }.toMutableSet()
+    private fun getBestScore(): Int = getPrefs().getInt("best_score", 0)
 
-        return GameState(
-            coins = prefs.getInt("coins", 0),
-            hp = prefs.getInt("hp", 100),
-            currentLevel = prefs.getInt("currentLevel", 1),
-            unlockedLevel = prefs.getInt("unlockedLevel", 1),
-            finalBossDefeated = prefs.getBoolean("finalBossDefeated", false),
-            equippedWeapon = weapon,
-            equippedOutfit = outfit,
-            ownedWeapons = ownedW,
-            ownedOutfits = ownedO
-        )
-    }
-}
-cat << 'EOF' > app/src/main/java/com/booda/shadi/MainActivity.kt
-package com.booda.shadi
-
-import android.app.AlertDialog
-import android.os.Bundle
-import android.widget.FrameLayout
-import androidx.appcompat.app.AppCompatActivity
-
-class MainActivity : AppCompatActivity() {
-
-    private lateinit var state: GameState
-    private lateinit var gameView: GameView
-
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        state = loadState()
-
-        val root = FrameLayout(this)
-        gameView = GameView(
-            context = this,
-            state = state,
-            onStateChanged = { saveState() },
-            onOpenShop = { runOnUiThread { showShopDialog() } }
-        )
-        root.addView(gameView)
-        setContentView(root)
-    }
-
-    private fun showShopDialog() {
-        val items = mutableListOf<String>()
-        val actions = mutableListOf<() -> Unit>()
-
-        for (w in Weapon.entries) {
-            val tag = if (w in state.ownedWeapons) "تجهيز" else "${w.price} كوينز"
-            items.add("سلاح: ${w.title} ($tag)")
-            actions.add {
-                state.buyWeapon(w)
-                saveState()
-            }
+    private fun saveBestScoreIfHigher(score: Int) {
+        val current = getBestScore()
+        if (score > current) {
+            getPrefs().edit().putInt("best_score", score).apply()
         }
-        for (o in Outfit.entries) {
-            val tag = if (o in state.ownedOutfits) "تجهيز" else "${o.price} كوينز"
-            items.add("لبس: ${o.title} ($tag)")
-            actions.add {
-                state.buyOutfit(o)
-                saveState()
-            }
-        }
-        items.add("موجة صدمة EMP (فوري)")
-        actions.add { gameView.triggerEmp() }
-
-        AlertDialog.Builder(this)
-            .setTitle("متجر شادي | الكوينز: ${state.coins}")
-            .setItems(items.toTypedArray()) { _, which -> actions[which]() }
-            .setNegativeButton("إغلاق", null)
-            .show()
     }
 
-    private fun saveState() {
-        getSharedPreferences("shadi_save", MODE_PRIVATE).edit()
-            .putInt("coins", state.coins)
-            .putInt("hp", state.hp)
-            .putInt("currentLevel", state.currentLevel)
-            .putInt("unlockedLevel", state.unlockedLevel)
-            .putBoolean("finalBossDefeated", state.finalBossDefeated)
-            .putString("weapon", state.equippedWeapon.name)
-            .putString("outfit", state.equippedOutfit.name)
-            .putStringSet("ownedWeapons", state.ownedWeapons.map { it.name }.toSet())
-            .putStringSet("ownedOutfits", state.ownedOutfits.map { it.name }.toSet())
-            .apply()
+    override fun onPause() {
+        super.onPause()
+        gameView?.pause()
     }
 
-    private fun loadState(): GameState {
-        val prefs = getSharedPreferences("shadi_save", MODE_PRIVATE)
-        val weapon = runCatching { Weapon.valueOf(prefs.getString("weapon", "PISTOL")!!) }.getOrDefault(Weapon.PISTOL)
-        val outfit = runCatching { Outfit.valueOf(prefs.getString("outfit", "DOOM_TEE")!!) }.getOrDefault(Outfit.DOOM_TEE)
-        val ownedW = prefs.getStringSet("ownedWeapons", setOf("PISTOL"))!!
-            .mapNotNull { runCatching { Weapon.valueOf(it) }.getOrNull() }.toMutableSet()
-        val ownedO = prefs.getStringSet("ownedOutfits", setOf("DOOM_TEE"))!!
-            .mapNotNull { runCatching { Outfit.valueOf(it) }.getOrNull() }.toMutableSet()
+    override fun onResume() {
+        super.onResume()
+        gameView?.resume()
+    }
 
-        return GameState(
-            coins = prefs.getInt("coins", 0),
-            hp = prefs.getInt("hp", 100),
-            currentLevel = prefs.getInt("currentLevel", 1),
-            unlockedLevel = prefs.getInt("unlockedLevel", 1),
-            finalBossDefeated = prefs.getBoolean("finalBossDefeated", false),
-            equippedWeapon = weapon,
-            equippedOutfit = outfit,
-            ownedWeapons = ownedW,
-            ownedOutfits = ownedO
-        )
+    override fun onDestroy() {
+        gameView?.pause()
+        super.onDestroy()
     }
 }
