@@ -24,7 +24,7 @@ jobs:
       - name: Print error summary
         if: failure()
         run: |
-          grep -nE "FAILURE:|Execution failed|Caused by:|> Task .*(FAILED|error)" build.log | tail -n 30 || tail -n 40 build.log
+          grep -nE "^e: |FAILURE:|Execution failed|Caused by:|> Task .*(FAILED|error)" build.log | tail -n 35 || tail -n 40 build.log
       - uses: actions/upload-artifact@v4
         if: success()
         with:
