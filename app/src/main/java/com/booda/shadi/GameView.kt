@@ -17,12 +17,6 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
 
-enum class GameState {
-    PLAYING,
-    PAUSED,
-    VICTORY,
-    GAME_OVER
-}
 
 private data class Platform(val rect: RectF)
 private data class Spike(val rect: RectF)
