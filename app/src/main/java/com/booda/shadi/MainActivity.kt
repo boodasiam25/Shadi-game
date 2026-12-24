@@ -1,7 +1,6 @@
 package com.booda.shadi
 
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.Context
 import android.graphics.Color
 import android.os.Bundle
@@ -13,26 +12,29 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import java.io.File
 
 class MainActivity : Activity() {
 
     private lateinit var rootLayout: FrameLayout
-    private var gameView: GameView? = null
+    private var gameView: View? = null
     private lateinit var menuOverlay: LinearLayout
-    private lateinit var bestScoreText: TextView
-    private var currentState: GameState = defaultGameState()
+    private lateinit var statusText: TextView
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         Thread.setDefaultUncaughtExceptionHandler { _, throwable ->
             val stack = throwable.stackTraceToString()
+            runCatching {
+                File(filesDir, "last_crash.txt").writeText(stack)
+            }
             runOnUiThread {
-                showCrashScreen(stack)
+                runCatching { showCrashScreen(stack) }
             }
         }
 
-        try {
+        runCatching {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
             rootLayout = FrameLayout(this).apply {
@@ -47,33 +49,59 @@ class MainActivity : Activity() {
 
             val titleText = TextView(this).apply {
                 text = "شادي يقاتل الأعداء"
-                textSize = 30f
+                textSize = 28f
                 setTextColor(Color.WHITE)
                 gravity = Gravity.CENTER
             }
 
-            bestScoreText = TextView(this).apply {
-                text = "أعلى نتيجة: ${getBestScore()}"
-                textSize = 18f
-                setTextColor(Color.parseColor("#90CAF9"))
+            val crashFile = File(filesDir, "last_crash.txt")
+            val lastCrash = if (crashFile.exists()) crashFile.readText().take(400) else ""
+
+            statusText = TextView(this).apply {
+                text = if (lastCrash.isNotEmpty()) "آخر كراش:\n$lastCrash" else "أعلى نتيجة: ${getBestScore()}"
+                textSize = if (lastCrash.isNotEmpty()) 12f else 18f
+                setTextColor(if (lastCrash.isNotEmpty()) Color.parseColor("#FF8A80") else Color.parseColor("#90CAF9"))
                 gravity = Gravity.CENTER
-                setPadding(0, 16, 0, 32)
+                setPadding(0, 16, 0, 24)
             }
 
             val startButton = Button(this).apply {
                 text = "ابدأ اللعب"
                 textSize = 20f
-                setOnClickListener { startGame() }
+                setOnClickListener { startGameSafely() }
             }
 
             menuOverlay.addView(titleText)
-            menuOverlay.addView(bestScoreText)
+            menuOverlay.addView(statusText)
             menuOverlay.addView(startButton)
 
             rootLayout.addView(menuOverlay)
             setContentView(rootLayout)
-        } catch (t: Throwable) {
-            showCrashScreen(t.stackTraceToString())
+        }.onFailure { err ->
+            showCrashScreen(err.stackTraceToString())
+        }
+    }
+
+    private fun startGameSafely() {
+        runCatching {
+            val stateClass = Class.forName("com.booda.shadi.GameState")
+            val initialState = stateClass.enumConstants?.firstOrNull()
+
+            val ctor = GameView::class.java.constructors.firstOrNull { it.parameterCount == 4 }
+                ?: error("No 4-arg constructor found on GameView")
+
+            val onDone: () -> Unit = {
+                runOnUiThread {
+                    statusText.text = "أعلى نتيجة: ${getBestScore()}"
+                }
+            }
+
+            val view = ctor.newInstance(this, initialState, onDone, onDone) as View
+            gameView = view
+            rootLayout.addView(view, 0)
+            menuOverlay.visibility = View.GONE
+        }.onFailure { err ->
+            showCrashScreen("START_GAME_ERROR:\n${err.stackTraceToString()}")
         }
     }
 
@@ -90,83 +118,6 @@ class MainActivity : Activity() {
         setContentView(scroll)
     }
 
-    private fun startGame() {
-        try {
-            gameView?.let {
-                invokeIfExists(it, "pause")
-                invokeIfExists(it, "pauseGame")
-                rootLayout.removeView(it)
-            }
-
-            val view = GameView(
-                this,
-                currentState,
-                {
-                    runOnUiThread {
-                        bestScoreText.text = "أعلى نتيجة: ${getBestScore()}"
-                    }
-                },
-                {
-                    runOnUiThread {
-                        AlertDialog.Builder(this)
-                            .setTitle("المتجر")
-                            .setMessage("المتجر قيد التطوير حاليًا.")
-                            .setPositiveButton("حسنًا", null)
-                            .show()
-                    }
-                }
-            )
-
-            gameView = view
-            invokeIfExists(view, "resume")
-            invokeIfExists(view, "resumeGame")
-            rootLayout.addView(view, 0)
-            menuOverlay.visibility = View.GONE
-        } catch (t: Throwable) {
-            showCrashScreen(t.stackTraceToString())
-        }
-    }
-
-    private fun invokeIfExists(target: Any, methodName: String) {
-        try {
-            val method = target.javaClass.getMethod(methodName)
-            method.invoke(target)
-        } catch (_: Throwable) {
-        }
-    }
-
-    private fun getPrefs() = getSharedPreferences("shadi_prefs", Context.MODE_PRIVATE)
-
-    private fun getBestScore(): Int = getPrefs().getInt("best_score", 0)
-
-    override fun onPause() {
-        super.onPause()
-        gameView?.let {
-            invokeIfExists(it, "pause")
-            invokeIfExists(it, "pauseGame")
-        }
-    }
-
-    override fun onResume() {
-        super.onResume()
-        gameView?.let {
-            invokeIfExists(it, "resume")
-            invokeIfExists(it, "resumeGame")
-        }
-    }
-
-    override fun onDestroy() {
-        gameView?.let {
-            invokeIfExists(it, "pause")
-            invokeIfExists(it, "pauseGame")
-        }
-        super.onDestroy()
-    }
-
-    companion object {
-        private fun defaultGameState(): GameState {
-            val values = GameState::class.java.enumConstants
-            return values?.firstOrNull() ?: error("GameState has no enum constants")
-        }
-    }
+    private fun getBestScore(): Int =
+        getSharedPreferences("shadi_prefs", Context.MODE_PRIVATE).getInt("best_score", 0)
 }
