@@ -13,6 +13,8 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import java.io.File
+import java.lang.reflect.InvocationTargetException
+import java.lang.reflect.Modifier
 
 class MainActivity : Activity() {
 
@@ -82,10 +84,47 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun resolveGameState(): Any {
+        val stateClass = Class.forName("com.booda.shadi.GameState")
+
+        stateClass.enumConstants?.firstOrNull()?.let { return it }
+
+        runCatching {
+            val instanceField = stateClass.getField("INSTANCE")
+            instanceField.get(null)?.let { return it }
+        }
+
+        for (nested in stateClass.declaredClasses) {
+            nested.enumConstants?.firstOrNull()?.let { return it }
+            runCatching {
+                val f = nested.getField("INSTANCE")
+                f.get(null)?.let { return it }
+            }
+            if (stateClass.isAssignableFrom(nested)) {
+                runCatching {
+                    val ctor = nested.getDeclaredConstructor().apply { isAccessible = true }
+                    return ctor.newInstance()
+                }
+            }
+        }
+
+        for (ctor in stateClass.declaredConstructors) {
+            if (ctor.parameterCount == 0 && Modifier.isPublic(ctor.modifiers)) {
+                return ctor.newInstance()
+            }
+        }
+
+        val info = buildString {
+            append("GameState isEnum=${stateClass.isEnum}, modifiers=${stateClass.modifiers}\n")
+            append("Declared classes: ${stateClass.declaredClasses.joinToString { it.name }}\n")
+            append("Fields: ${stateClass.declaredFields.joinToString { it.name }}")
+        }
+        error("Could not resolve non-null GameState:\n$info")
+    }
+
     private fun startGameSafely() {
         runCatching {
-            val stateClass = Class.forName("com.booda.shadi.GameState")
-            val initialState = stateClass.enumConstants?.firstOrNull()
+            val initialState = resolveGameState()
 
             val ctor = GameView::class.java.constructors.firstOrNull { it.parameterCount == 4 }
                 ?: error("No 4-arg constructor found on GameView")
@@ -98,10 +137,25 @@ class MainActivity : Activity() {
 
             val view = ctor.newInstance(this, initialState, onDone, onDone) as View
             gameView = view
+            invokeIfExists(view, "resume")
+            invokeIfExists(view, "resumeGame")
             rootLayout.addView(view, 0)
             menuOverlay.visibility = View.GONE
         }.onFailure { err ->
-            showCrashScreen("START_GAME_ERROR:\n${err.stackTraceToString()}")
+            val rootCause = if (err is InvocationTargetException && err.targetException != null) {
+                err.targetException!!
+            } else {
+                err
+            }
+            showCrashScreen("START_GAME_ERROR:\n${rootCause.stackTraceToString()}")
+        }
+    }
+
+    private fun invokeIfExists(target: Any, methodName: String) {
+        try {
+            val method = target.javaClass.getMethod(methodName)
+            method.invoke(target)
+        } catch (_: Throwable) {
         }
     }
 
@@ -120,4 +174,28 @@ class MainActivity : Activity() {
 
     private fun getBestScore(): Int =
         getSharedPreferences("shadi_prefs", Context.MODE_PRIVATE).getInt("best_score", 0)
+
+    override fun onPause() {
+        super.onPause()
+        gameView?.let {
+            invokeIfExists(it, "pause")
+            invokeIfExists(it, "pauseGame")
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        gameView?.let {
+            invokeIfExists(it, "resume")
+            invokeIfExists(it, "resumeGame")
+        }
+    }
+
+    override fun onDestroy() {
+        gameView?.let {
+            invokeIfExists(it, "pause")
+            invokeIfExists(it, "pauseGame")
+        }
+        super.onDestroy()
+    }
 }
