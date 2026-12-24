@@ -19,7 +19,7 @@ class MainActivity : Activity() {
     private var gameView: GameView? = null
     private lateinit var menuOverlay: LinearLayout
     private lateinit var bestScoreText: TextView
-    private var currentState: Int = 0
+    private var currentState: GameState = defaultGameState()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -75,8 +75,10 @@ class MainActivity : Activity() {
         val view = GameView(
             this,
             currentState,
-            { newState ->
-                currentState = newState
+            {
+                runOnUiThread {
+                    bestScoreText.text = "أعلى نتيجة: ${getBestScore()}"
+                }
             },
             {
                 runOnUiThread {
@@ -130,5 +132,12 @@ class MainActivity : Activity() {
             invokeIfExists(it, "pauseGame")
         }
         super.onDestroy()
+    }
+
+    companion object {
+        private fun defaultGameState(): GameState {
+            val values = GameState::class.java.enumConstants
+            return values?.firstOrNull() ?: error("GameState has no enum constants")
+        }
     }
 }
